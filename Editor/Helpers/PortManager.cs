@@ -118,14 +118,33 @@ namespace UnityTcp.Editor.Helpers
 
         /// <summary>
         /// Check if a specific port is available for binding
+        /// Uses same socket options as the actual TCP listener to ensure consistent behavior
         /// </summary>
         /// <param name="port">Port to check</param>
         /// <returns>True if port is available</returns>
         public static bool IsPortAvailable(int port)
         {
+            TcpListener testListener = null;
             try
             {
-                var testListener = new TcpListener(IPAddress.Loopback, port);
+                testListener = new TcpListener(IPAddress.Loopback, port);
+                
+                // Use same socket options as the actual listener for consistent checking
+                // NO reuse allowed - ensures complete port isolation between instances
+                testListener.Server.SetSocketOption(
+                    SocketOptionLevel.Socket,
+                    SocketOptionName.ReuseAddress,
+                    false  // Disable all port reuse to match actual listener behavior
+                );
+                
+#if UNITY_EDITOR_WIN
+                try
+                {
+                    testListener.ExclusiveAddressUse = true; // Require exclusive access for availability check
+                }
+                catch { }
+#endif
+                
                 testListener.Start();
                 testListener.Stop();
                 return true;
@@ -133,6 +152,10 @@ namespace UnityTcp.Editor.Helpers
             catch (SocketException)
             {
                 return false;
+            }
+            finally
+            {
+                try { testListener?.Stop(); } catch { }
             }
         }
 
@@ -160,6 +183,30 @@ namespace UnityTcp.Editor.Helpers
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Detect if another Unity TCP instance is already using this port
+        /// Provides better error reporting for port conflicts
+        /// </summary>
+        /// <param name="port">Port to check</param>
+        /// <returns>Detailed information about port usage</returns>
+        public static (bool inUse, string description) CheckPortConflict(int port)
+        {
+            // First check basic availability with exclusive access
+            if (IsPortAvailable(port))
+            {
+                return (false, "Port is available");
+            }
+
+            // Port is in use, try to determine what's using it
+            if (IsPortUsedByUnityTcp(port))
+            {
+                return (true, "Port is in use by another Unity TCP Bridge instance");
+            }
+
+            // Port is in use by something else
+            return (true, "Port is in use by another process");
         }
 
         /// <summary>

@@ -92,8 +92,8 @@ namespace UnityTcp.Editor
 
             try
             {
-                // Prefer stored project port and start using the robust Start() path (with retries/options)
-                currentUnityPort = PortManager.GetPortWithFallback();
+                // Auto-connect mode also gets a fresh port - no reuse
+                // Note: Start() will call DiscoverNewPort() internally, so we don't need to set currentUnityPort here
                 Start();
                 isAutoConnectMode = true;
 
@@ -291,11 +291,12 @@ namespace UnityTcp.Editor
 
                 Stop();
 
-                // Attempt fast bind with stored-port preference (sticky per-project)
+                // Always discover a completely new port - no reuse to ensure instance isolation
                 try
                 {
-                    // Always consult PortManager first so we prefer the persisted project port
-                    currentUnityPort = PortManager.GetPortWithFallback();
+                    // Discover fresh port for this instance - no reuse of stored ports
+                    currentUnityPort = PortManager.DiscoverNewPort();
+                    if (IsDebugEnabled()) Debug.Log($"<b><color=#2EA3FF>Unity TCP</color></b>: Using fresh port {currentUnityPort} for this instance");
 
                     // Breadcrumb: Start
                     LogBreadcrumb("Start");
@@ -308,15 +309,23 @@ namespace UnityTcp.Editor
                         try
                         {
                             listener = new TcpListener(IPAddress.Loopback, currentUnityPort);
-                            listener.Server.SetSocketOption(
-                                SocketOptionLevel.Socket,
-                                SocketOptionName.ReuseAddress,
-                                true
-                            );
+                            
+                            // Configure socket options for complete port isolation - NO reuse allowed
+                            try
+                            {
+                                listener.Server.SetSocketOption(
+                                    SocketOptionLevel.Socket,
+                                    SocketOptionName.ReuseAddress,
+                                    false  // Disable all port reuse to ensure complete isolation between instances
+                                );
+                            }
+                            catch { }
+
 #if UNITY_EDITOR_WIN
                             try
                             {
-                                listener.ExclusiveAddressUse = false;
+                                // On Windows: Force exclusive access
+                                listener.ExclusiveAddressUse = true;
                             }
                             catch { }
 #endif
@@ -335,34 +344,87 @@ namespace UnityTcp.Editor
                         catch (SocketException se) when (se.SocketErrorCode == SocketError.AddressAlreadyInUse && attempt < maxImmediateRetries)
                         {
                             attempt++;
+                            if (IsDebugEnabled())
+                            {
+                                var (inUse, description) = PortManager.CheckPortConflict(currentUnityPort);
+                                Debug.LogWarning($"<b><color=#2EA3FF>Unity TCP</color></b>: Port {currentUnityPort} bind failed (attempt {attempt}/{maxImmediateRetries}): {description}");
+                            }
                             Thread.Sleep(retrySleepMs);
                             continue;
                         }
                         catch (SocketException se) when (se.SocketErrorCode == SocketError.AddressAlreadyInUse && attempt >= maxImmediateRetries)
                         {
-                            currentUnityPort = PortManager.GetPortWithFallback();
-                            listener = new TcpListener(IPAddress.Loopback, currentUnityPort);
-                            listener.Server.SetSocketOption(
-                                SocketOptionLevel.Socket,
-                                SocketOptionName.ReuseAddress,
-                                true
-                            );
+                            // Report the port conflict before switching
+                            var (inUse, description) = PortManager.CheckPortConflict(currentUnityPort);
+                            if (IsDebugEnabled()) Debug.LogWarning($"<b><color=#2EA3FF>Unity TCP</color></b>: Port {currentUnityPort} persistently busy: {description}");
+                            
+                            // Force discovery of a new port since the current one is persistently busy
+                            try
+                            {
+                                currentUnityPort = PortManager.DiscoverNewPort();
+                                if (IsDebugEnabled()) Debug.Log($"<b><color=#2EA3FF>Unity TCP</color></b>: Switched to new port {currentUnityPort} after retries failed");
+                            }
+                            catch (Exception ex)
+                            {
+                                Debug.LogError($"Failed to discover new port after retries: {ex.Message}");
+                                throw new Exception($"Unable to find any available ports: {ex.Message}");
+                            }
+                            
+                            // Try to bind to the newly discovered port with a final retry attempt
+                            bool newPortBound = false;
+                            for (int finalAttempt = 0; finalAttempt < 2; finalAttempt++)
+                            {
+                                try
+                                {
+                                    listener = new TcpListener(IPAddress.Loopback, currentUnityPort);
+                                    
+                                    // Configure socket options for complete port isolation - NO reuse allowed
+                                    try
+                                    {
+                                        listener.Server.SetSocketOption(
+                                            SocketOptionLevel.Socket,
+                                            SocketOptionName.ReuseAddress,
+                                            false  // Disable all port reuse to ensure complete isolation between instances
+                                        );
+                                    }
+                                    catch { }
+
 #if UNITY_EDITOR_WIN
-                            try
-                            {
-                                listener.ExclusiveAddressUse = false;
-                            }
-                            catch { }
+                                    try
+                                    {
+                                        // On Windows: Force exclusive access
+                                        listener.ExclusiveAddressUse = true;
+                                    }
+                                    catch { }
 #endif
-                            try
-                            {
-                                listener.Server.LingerState = new LingerOption(true, 0);
+                                    try
+                                    {
+                                        listener.Server.LingerState = new LingerOption(true, 0);
+                                    }
+                                    catch (Exception)
+                                    {
+                                    }
+                                    listener.Start();
+                                    newPortBound = true;
+                                    break;
+                                }
+                                catch (SocketException bindEx) when (bindEx.SocketErrorCode == SocketError.AddressAlreadyInUse && finalAttempt == 0)
+                                {
+                                    // Race condition: newly discovered port became busy, try one more new port
+                                    if (IsDebugEnabled()) Debug.LogWarning($"<b><color=#2EA3FF>Unity TCP</color></b>: Newly discovered port {currentUnityPort} also became busy, trying another...");
+                                    currentUnityPort = PortManager.DiscoverNewPort();
+                                    continue;
+                                }
                             }
-                            catch (Exception)
+                            
+                            if (newPortBound)
                             {
+                                break;
                             }
-                            listener.Start();
-                            break;
+                            else
+                            {
+                                throw new Exception($"Failed to bind to any discovered ports, including fallback attempts");
+                            }
                         }
                     }
 
